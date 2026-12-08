@@ -1,0 +1,8 @@
+{
+  "name": "BriefReady",
+  "description": "AI-powered Project Brief Review and Requirements Extraction tool for freelancers, developers, agencies, and small teams.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
