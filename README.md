@@ -29,14 +29,15 @@ BriefReady analyzes raw client text on a server-side Express backend using the G
 All features listed below are implemented in the current codebase:
 
 - **Multi-Channel Request Composer**: Paste raw client text tagged by source channel (`Email`, `Chat Message`, `Call Notes`, or `Other`) with live word/character counts, `Ctrl/Cmd + Enter` submission, Clear button, and three built-in sample client requests (`E-Commerce Redesign Email`, `SaaS Portal Slack Message`, `Agency Discovery Call Notes`) that populate the editor for live AI analysis.
-- **Evidence-Backed Requirements Extraction**: Every confirmed requirement requires a verbatim `sourceQuote` verified against the original request on the server (via normalized substring matching, ellipsis-separated fragments, or >=80% significant-token grounding). Items without direct evidence are automatically demoted to *Inferred — Needs Confirmation*.
+- **Source-Grounded Requirements Extraction**: The model is prompted to attach a `sourceQuote` from the original message to every confirmed requirement, and the server validates grounding via `hasDirectSourceEvidence()`—checking for a normalized (case- and punctuation-insensitive) substring match, ellipsis-separated fragments, or a fallback >=80% significant-token overlap (minimum 2 significant tokens). This is a heuristic **source-grounding validation** check rather than strict character-for-character verbatim matching; items that fail grounding are automatically demoted to *Inferred — Needs Confirmation*.
 - **Strict Classification & Deduplication**:
   - Consolidates overlapping or duplicate confirmed requirements without losing detail.
   - Keeps explicitly stated subjective preferences (e.g., *"modern design"*) and vague timeline intentions (e.g., *"ASAP"*) in Confirmed Requirements while simultaneously flagging what needs concrete clarification.
   - Prevents unrequested industry-standard features (such as authentication, payment gateways, admin panels, or databases) from leaking into confirmed requirements or client-approved deliverables.
   - Prevents fabricated budget values when no pricing or budget signal exists in the original message.
-- **Resilient Server-Side Gemini Integration**:
+- **Resilient & Rate-Limited Server-Side Gemini Integration**:
   - Uses `@google/genai` strictly on the Express backend (`POST /api/analyze-brief`) with `responseMimeType: 'application/json'` and a strict `responseSchema`.
+  - Protects `POST /api/analyze-brief` with per-IP in-memory sliding-window rate limiting (`10` requests per 15-minute window), a per-IP concurrency limit (`2` simultaneous requests), JSON Content-Type validation (`415`), payload size limits (`1mb`), and standard `RateLimit-*` / `Retry-After` headers.
   - Supports both NDJSON streaming (`Accept: application/x-ndjson`) with live progress events and 3-second keepalive pings, and standard JSON responses for direct API clients.
   - Supports user cancellation (`AbortController`) and duplicate-submission protection.
   - Automatic retry with exponential backoff (`1.5s`, then `3.0s` + random jitter), 25-second per-attempt timeout, and model fallback (`gemini-3.5-flash` for attempts 1–2, `gemini-3.1-flash-lite` for attempt 3) strictly for transient HTTP `503` / `429` errors; fails immediately on permanent errors (such as invalid API keys or invalid input) without fabricating fallback analysis.
@@ -53,14 +54,15 @@ All features listed below are implemented in the current codebase:
   - Copy the verbatim original client request.
   - Download the complete brief as **Markdown (`.md`)** or **Plain Text (`.txt`)** with slugified filenames.
 - **Local Browser History**: Automatically saves up to 25 generated briefs in browser `localStorage` (`briefready_saved_briefs_v1`) for quick switching and deletion from the sidebar.
-- **Health Endpoint**: `GET /api/health` reports server liveness, whether `GEMINI_API_KEY` is configured, and the configured Gemini model names.
+- **Minimal Health Endpoint**: `GET /api/health` returns `{ "status": "ok" }` with `Cache-Control: no-store` for basic liveness checks without exposing internal configuration or model details.
 
 ### Verification Status
 To distinguish what has been directly tested from what has only been inspected in source code:
 
 - **Verified through testing**:
-  - Live Gemini brief analysis via `POST /api/analyze-brief` (tested with detailed e-commerce and vague food-delivery client requests), including transient `503` retry/error handling and `GET /api/health`.
-  - Server-side classification logic: verbatim `sourceQuote` grounding, requirement deduplication, budget-fabrication guard, and separation of explicit vs. inferred deliverables.
+  - Live Gemini brief analysis via `POST /api/analyze-brief` (tested with detailed e-commerce and vague food-delivery client requests), including transient `503` retry/error handling.
+  - Server-side classification and grounding logic: source-grounding validation (`hasDirectSourceEvidence`), requirement deduplication, budget-fabrication guard, and separation of explicit vs. inferred deliverables.
+  - API hardening checks: minimal `GET /api/health` response (`{ "status": "ok" }`), `RateLimit-*` headers and HTTP `429` throttling on `POST /api/analyze-brief`, Content-Type (`415`) and malformed JSON (`400`) rejection, and production error sanitization.
   - Export text formatters (`formatBriefAsMarkdown`, `formatBriefAsPlainText`, `formatClientQuestionsEmail`), TypeScript checking (`npm run lint`), production build (`npm run build`), and dev server HTML/asset serving.
 - **Implemented in source code (not independently tested across all edge cases)**:
   - Interactive browser UI flows including inline add/edit/delete across all sections, move-to-unclear and promote-to-confirmed actions, deliverable checkboxes and progress bar updates, section filter tabs and live keyword search, `Ctrl/Cmd + Enter` submission, mid-request cancellation (`AbortController`), browser clipboard/file-download triggers, responsive mobile drawer, and `localStorage` persistence/25-item cap.
@@ -73,21 +75,21 @@ To distinguish what has been directly tested from what has only been inspected i
 ┌─────────────────────────────┐        POST /api/analyze-brief        ┌──────────────────────────────────┐
 │   React + Vite Frontend     │ ────────────────────────────────────► │   Express Backend (server.ts)    │
 │                             │   { requestText, sourceChannel }      │                                  │
-│  • RequestInputView         │                                       │  1. Input validation (12–30k ch) │
+│  • RequestInputView         │                                       │  1. Rate limit + input bounds    │
 │  • NDJSON Stream Reader     │ ◄──────────────────────────────────── │  2. Gemini API (@google/genai)   │
 │  • BriefWorkspaceView       │   NDJSON events: status / ping /      │     - Structured JSON Schema     │
 │  • Inline Editors & Search  │   result (ProjectBrief) / error       │     - 3-attempt backoff + model  │
 │  • Markdown / Text Export   │                                       │       fallback on 503/429        │
 │  • localStorage History     │                                       │  3. Post-processing & grounding  │
-└─────────────────────────────┘                                       │     - Verbatim sourceQuote check │
+└─────────────────────────────┘                                       │     - Source-grounding check     │
                                                                       │     - Deduplication & sorting    │
                                                                       │     - Inferred tech separation   │
                                                                       └──────────────────────────────────┘
 ```
 
 1. **Submit**: The user pastes a client request, selects the source channel, and clicks **Generate Project Brief**.
-2. **Validate & Stream**: The Express server enforces a `1mb` JSON payload limit and 12–30,000 character request bounds, opens an NDJSON stream with 3-second keepalive pings, and calls Gemini using a strict system instruction and JSON response schema.
-3. **Ground & Normalize**: Before returning the brief, `buildNormalizedBrief()` in `server.ts` verifies verbatim evidence for confirmed requirements, consolidates duplicates, enforces separation between explicit and inferred deliverables, guards against invented budgets, and attaches the untouched `originalRequest`.
+2. **Rate Limit, Validate & Stream**: The Express server enforces per-IP rate and concurrency limits, JSON Content-Type validation, a `1mb` JSON payload limit, and 12–30,000 character request bounds, then opens an NDJSON stream with 3-second keepalive pings and calls Gemini using a strict system instruction and JSON response schema.
+3. **Ground & Normalize**: Before returning the brief, `buildNormalizedBrief()` in `server.ts` runs heuristic source-grounding validation on each `sourceQuote` (demoting ungrounded items to *Inferred — Needs Confirmation*), consolidates duplicates, enforces separation between explicit and inferred deliverables, guards against invented budgets, and attaches the untouched `originalRequest`.
 4. **Review, Edit & Export**: The frontend displays the structured brief, persists edits in browser `localStorage`, and lets the user copy or export the finalized brief as `.md`, `.txt`, or a client email draft.
 
 ---
@@ -204,10 +206,11 @@ Environment variables are loaded on the server via `import 'dotenv/config'` at t
 
 | Variable | Defined In / Read By | Required | Behavior |
 |---|---|---|---|
-| `GEMINI_API_KEY` | `.env.example`, `server.ts` | **Yes** | Server-side API key used by `@google/genai`. If unset or still set to `"MY_GEMINI_API_KEY"`, `/api/analyze-brief` returns HTTP `503` (`MISSING_API_KEY`) and `/api/health` reports `geminiConfigured: false`. |
+| `GEMINI_API_KEY` | `.env.example`, `server.ts` | **Yes** | Server-side API key used by `@google/genai`. If unset or still set to `"MY_GEMINI_API_KEY"`, `/api/analyze-brief` returns HTTP `503` (`MISSING_API_KEY`). |
 | `APP_URL` | `.env.example` only | **No (optional, currently unused placeholder)** | Present in `.env.example` as `"MY_APP_URL"`, but **not read anywhere** in `server.ts`, `vite.config.ts`, or `src/`. |
 | `PORT` | `server.ts` | No | Server listening port; defaults to `3000` if unset. |
-| `NODE_ENV` | `server.ts` | No | When set to `production`, `server.ts` serves static files from `dist/` instead of Vite dev middleware and omits verbose diagnostic `details` in error responses. |
+| `NODE_ENV` | `server.ts` | No | When set to `production`, `server.ts` serves static files from `dist/` instead of Vite dev middleware and returns sanitized generic client error messages while keeping diagnostic details in server logs only. |
+| `TRUST_PROXY` | `server.ts` | No | Controls Express `trust proxy` for `req.ip` in rate limiting. Defaults to `false` (ignores `X-Forwarded-For` to prevent spoofing when directly exposed). Set to the exact trusted proxy hop count (e.g., `1` behind Cloud Run/Nginx, `2` behind CDN + LB) or a trusted proxy subnet (`loopback` / CIDR) matching your hosting topology. Unsafe wildcard `true` is rejected. |
 | `DISABLE_HMR` | `vite.config.ts` | No | When set to `'true'`, disables Vite HMR and file watching during development. |
 
 ---
@@ -251,8 +254,9 @@ This runs `tsx server.ts`, starting the Express API server with Vite mounted in 
 
 - **Server-Side API Key Handling**: `GEMINI_API_KEY` is read exclusively in `server.ts` (`process.env.GEMINI_API_KEY`). No `VITE_*` secret variables or Vite `define` injections are used, so API credentials are never bundled into or exposed to the browser.
 - **Git Exclusions**: `.gitignore` excludes `.env*` (while keeping `!.env.example` tracked), `.aistudio/`, `*.pem`, `*.key`, `dist/`, `node_modules/`, and `*.log`. Never commit a real `.env` file or secret key to GitHub.
-- **No Authentication or Rate Limiting Yet**: `/api/analyze-brief` and `/api/health` currently have no user authentication or request rate limiting. Input size is bounded (`1mb` JSON limit and `30,000` max characters), which is suitable for local or single-user use, but rate limiting and access controls should be added before exposing the server publicly to protect your Gemini API quota.
-- **Error & Health Responses**: In `NODE_ENV=production`, `server.ts` suppresses the verbose `details` field in API errors; note that the catch-all `502` fallback still includes the upstream error message (`rawMessage`), and `GET /api/health` publicly reports `geminiConfigured` and the configured model names.
+- **Rate Limiting & Request Protection**: `POST /api/analyze-brief` enforces a per-IP in-memory sliding-window limit (`10` requests per 15-minute window, with `RateLimit-*` and `Retry-After` headers and clean HTTP `429` JSON responses), a per-IP concurrency limit (`2` simultaneous in-flight requests), JSON `Content-Type` validation (`415`), a `1mb` body size limit (`413`), malformed JSON handling (`400`), and 12–30,000 character request bounds. Express disables `X-Powered-By`, defaults `trust proxy` to `false` (configurable via `TRUST_PROXY` to match your exact reverse-proxy hop count without allowing wildcard `true`), and applies `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on `/api` routes.
+- **Production Error Sanitization**: When `NODE_ENV=production`, `server.ts` returns sanitized, generic error messages for upstream and configuration failures (never exposing raw upstream error messages, stack traces, or internal setup hints to public clients) while keeping full diagnostic details in server-side logs.
+- **Minimal Health Endpoint**: `GET /api/health` returns only `{ "status": "ok" }` with `Cache-Control: no-store`, without exposing API key configuration status or internal model names.
 - **Client-Side Storage**: Generated briefs are saved locally in the user's browser via `localStorage` and are not sent to any external database.
 
 ---
@@ -260,15 +264,16 @@ This runs `tsx server.ts`, starting the Express API server with Vite mounted in 
 ## Current Limitations & Future Improvements
 
 ### Current Limitations
+- **In-Memory Rate Limiting (Single-Instance Only)**: The built-in rate limiter stores per-IP windows in Node.js process memory. Counters reset on server restart and are not shared across multiple horizontal server instances; a multi-instance public deployment should back rate limiting with Redis or an API gateway/CDN layer.
+- **No User Authentication**: `/api/analyze-brief` does not require user login or API tokens. While rate limiting protects a single instance against casual abuse, public multi-user hosting should add authentication or per-user quotas if you want strict access control over your Gemini API quota.
 - **Local-Only Persistence**: Generated briefs are stored exclusively in browser `localStorage` (capped at the 25 most recent briefs). Briefs do not sync across devices or browsers, and clearing browser data removes saved history.
-- **No Built-In Authentication or Rate Limiting**: Intended for local/personal use today; public multi-user hosting requires adding rate limiting and authentication to `/api/analyze-brief`.
 - **Text-Only Input**: Client requests must currently be pasted as text; direct file uploads (`.pdf`, `.docx`, `.eml`, or audio recordings) are not yet supported.
 - **Upstream Gemini Capacity**: Free-tier Gemini API keys may occasionally encounter temporary HTTP `503` (high demand) or `429` (rate limit) responses. BriefReady retries up to 3 times with backoff and displays a clear retry prompt rather than generating fake analysis.
 - **Not Publicly Deployed**: This repository is currently configured for local development and execution; no public live deployment is claimed.
 
 ### Planned Future Improvements *(Not Yet Implemented)*
 - **Cloud Accounts & Database Sync**: User authentication and persistent cloud storage for cross-device brief history and team workspaces.
-- **API Hardening for Public Hosting**: Per-user/IP rate limiting, request quotas, and fully generic production fallback error messages.
+- **Distributed Rate Limiting & User Quotas**: Redis-backed or gateway-level rate limiting and authenticated per-user quotas for multi-instance public hosting.
 - **File & Transcript Ingestion**: Upload PDFs, Word documents, email threads, or meeting transcripts directly for extraction.
 - **Rich Integrations & Exports**: Styled PDF export, shareable read-only client sign-off links, and one-click export to Notion, Linear, Jira, or Trello.
 - **Effort & Risk Estimation Assist**: Optional milestone breakdown and scope-risk scoring once client questions are answered.

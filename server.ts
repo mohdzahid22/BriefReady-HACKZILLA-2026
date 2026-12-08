@@ -768,16 +768,112 @@ async function generateBriefWithFallback(
   throw lastError;
 }
 
+const ANALYZE_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const ANALYZE_RATE_LIMIT_MAX = 10; // max requests per IP per window
+const ANALYZE_MAX_CONCURRENT_PER_IP = 2;
+const MAX_TRACKED_IPS = 5000;
+
+interface RateLimitBucket {
+  timestamps: number[];
+  activeRequests: number;
+}
+
+const analyzeRateBuckets = new Map<string, RateLimitBucket>();
+
+function pruneRateLimitBuckets(now: number): void {
+  for (const [ip, bucket] of analyzeRateBuckets.entries()) {
+    bucket.timestamps = bucket.timestamps.filter((ts) => now - ts < ANALYZE_RATE_LIMIT_WINDOW_MS);
+    if (bucket.timestamps.length === 0 && bucket.activeRequests <= 0) {
+      analyzeRateBuckets.delete(ip);
+    }
+  }
+}
+
+function getClientIp(req: express.Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function analyzeRateLimitMiddleware(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const now = Date.now();
+  if (analyzeRateBuckets.size > MAX_TRACKED_IPS) {
+    pruneRateLimitBuckets(now);
+  }
+
+  const clientIp = getClientIp(req);
+  let bucket = analyzeRateBuckets.get(clientIp);
+  if (!bucket) {
+    bucket = { timestamps: [], activeRequests: 0 };
+    analyzeRateBuckets.set(clientIp, bucket);
+  }
+
+  bucket.timestamps = bucket.timestamps.filter((ts) => now - ts < ANALYZE_RATE_LIMIT_WINDOW_MS);
+
+  const oldestTimestamp = bucket.timestamps[0];
+  const resetAtMs = oldestTimestamp
+    ? oldestTimestamp + ANALYZE_RATE_LIMIT_WINDOW_MS
+    : now + ANALYZE_RATE_LIMIT_WINDOW_MS;
+  const resetSeconds = Math.max(1, Math.ceil((resetAtMs - now) / 1000));
+
+  if (bucket.activeRequests >= ANALYZE_MAX_CONCURRENT_PER_IP) {
+    res.setHeader('RateLimit-Limit', String(ANALYZE_RATE_LIMIT_MAX));
+    res.setHeader('RateLimit-Remaining', String(Math.max(0, ANALYZE_RATE_LIMIT_MAX - bucket.timestamps.length)));
+    res.setHeader('RateLimit-Reset', String(resetSeconds));
+    res.setHeader('Retry-After', '5');
+    res.status(429).json({
+      error:
+        'Too many simultaneous brief requests are in progress. Please wait for your current request to finish and try again.',
+      code: 'TOO_MANY_CONCURRENT_REQUESTS',
+    });
+    return;
+  }
+
+  if (bucket.timestamps.length >= ANALYZE_RATE_LIMIT_MAX) {
+    res.setHeader('RateLimit-Limit', String(ANALYZE_RATE_LIMIT_MAX));
+    res.setHeader('RateLimit-Remaining', '0');
+    res.setHeader('RateLimit-Reset', String(resetSeconds));
+    res.setHeader('Retry-After', String(resetSeconds));
+    res.status(429).json({
+      error:
+        'Too many project brief requests from this connection. Please wait a few minutes before trying again.',
+      code: 'CLIENT_RATE_LIMITED',
+    });
+    return;
+  }
+
+  bucket.timestamps.push(now);
+  bucket.activeRequests += 1;
+
+  const remaining = Math.max(0, ANALYZE_RATE_LIMIT_MAX - bucket.timestamps.length);
+  res.setHeader('RateLimit-Limit', String(ANALYZE_RATE_LIMIT_MAX));
+  res.setHeader('RateLimit-Remaining', String(remaining));
+  res.setHeader('RateLimit-Reset', String(resetSeconds));
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    bucket.activeRequests = Math.max(0, bucket.activeRequests - 1);
+  };
+
+  res.on('finish', release);
+  res.on('close', release);
+  next();
+}
+
 function buildErrorResponse(err: unknown): {
   httpStatus: number;
   error: string;
   code: string;
   details?: string;
+  internalLog: string;
 } {
   const { status, apiStatus, rawMessage } = parseApiErrorDetails(err);
-  const devDetails = !isProduction
-    ? `HTTP ${status}${apiStatus ? ` (${apiStatus})` : ''}: ${rawMessage}`
-    : undefined;
+  const internalLog = `HTTP ${status}${apiStatus ? ` (${apiStatus})` : ''}: ${rawMessage}`;
+  const devDetails = !isProduction ? internalLog : undefined;
 
   if (
     status === 403 ||
@@ -786,68 +882,138 @@ function buildErrorResponse(err: unknown): {
   ) {
     return {
       httpStatus: 403,
-      error:
-        'Unable to authenticate with the Gemini API. Please check your GEMINI_API_KEY in Settings > Secrets.',
+      error: isProduction
+        ? 'The AI analysis service is temporarily unavailable. Please try again later.'
+        : 'Unable to authenticate with the Gemini API. Please check your GEMINI_API_KEY in Settings > Secrets.',
       code: 'API_KEY_INVALID',
       details: devDetails,
+      internalLog,
     };
   }
 
   if (status === 404 || apiStatus === 'NOT_FOUND') {
     return {
       httpStatus: 404,
-      error:
-        'The configured Gemini model could not be found. Check server model configuration and try again.',
+      error: isProduction
+        ? 'The AI analysis service is temporarily unavailable. Please try again later.'
+        : 'The configured Gemini model could not be found. Check server model configuration and try again.',
       code: 'MODEL_NOT_FOUND',
       details: devDetails,
+      internalLog,
     };
   }
 
   if (status === 429 || apiStatus === 'RESOURCE_EXHAUSTED') {
     return {
       httpStatus: 429,
-      error:
-        'The Gemini API quota or rate limit was reached. Wait a moment and retry, or select a billing-enabled API key in Settings > Secrets for higher quota.',
+      error: isProduction
+        ? 'The AI analysis service is temporarily busy. Please wait a moment and try again.'
+        : 'The Gemini API quota or rate limit was reached. Wait a moment and retry, or select a billing-enabled API key in Settings > Secrets for higher quota.',
       code: 'RATE_LIMITED',
       details: devDetails,
+      internalLog,
     };
   }
 
   if (status === 503 || apiStatus === 'UNAVAILABLE' || rawMessage.toLowerCase().includes('high demand')) {
     return {
       httpStatus: 503,
-      error:
-        'Gemini models are temporarily overloaded due to high demand. Wait a few seconds and click "Try Again", or configure a billing-enabled API key in Settings > Secrets for priority capacity.',
+      error: isProduction
+        ? 'The AI analysis service is temporarily experiencing high demand. Please wait a few seconds and click "Try Again".'
+        : 'Gemini models are temporarily overloaded due to high demand. Wait a few seconds and click "Try Again", or configure a billing-enabled API key in Settings > Secrets for priority capacity.',
       code: 'MODEL_OVERLOADED',
       details: devDetails,
+      internalLog,
     };
   }
 
   return {
     httpStatus: 502,
-    error: `Gemini analysis failed: ${rawMessage}`,
+    error: isProduction
+      ? 'Unable to complete the project brief analysis right now. Please try again shortly.'
+      : `Gemini analysis failed: ${rawMessage}`,
     code: 'AI_REQUEST_FAILED',
     details: devDetails,
+    internalLog,
   };
+}
+
+function resolveTrustProxy(rawValue: string | undefined): boolean | number | string {
+  const trimmed = rawValue?.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'false' || trimmed === '0') {
+    return false;
+  }
+  // Never allow wildcard `trust proxy = true`, which trusts arbitrary client-spoofed X-Forwarded-For headers
+  if (trimmed.toLowerCase() === 'true') {
+    console.warn(
+      '[BriefReady] Ignoring unsafe TRUST_PROXY=true. Specify an exact hop count (e.g., TRUST_PROXY=1) or trusted subnet instead.'
+    );
+    return false;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const hops = Number.parseInt(trimmed, 10);
+    return hops > 0 ? hops : false;
+  }
+  return trimmed;
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.disable('x-powered-by');
+  app.set('trust proxy', resolveTrustProxy(process.env.TRUST_PROXY));
 
-  app.get('/api/health', (_req, res) => {
-    const apiKeyConfigured = Boolean(
-      process.env.GEMINI_API_KEY?.trim() &&
-        process.env.GEMINI_API_KEY.trim() !== 'MY_GEMINI_API_KEY'
-    );
-    res.json({
-      ok: true,
-      geminiConfigured: apiKeyConfigured,
-      models: ['gemini-3.5-flash', 'gemini-3.1-flash-lite'],
-    });
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
   });
 
-  app.post('/api/analyze-brief', async (req, res) => {
+  app.use(express.json({ limit: '1mb' }));
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (!req.path.startsWith('/api')) {
+        next(err);
+        return;
+      }
+      const bodyErr = err as { type?: string; status?: number };
+      if (bodyErr?.type === 'entity.too.large') {
+        res.status(413).json({
+          error: 'Request payload is too large. Please shorten the submitted text and try again.',
+          code: 'PAYLOAD_TOO_LARGE',
+        });
+        return;
+      }
+      if (bodyErr?.type === 'entity.parse.failed' || bodyErr?.status === 400) {
+        res.status(400).json({
+          error: 'Invalid JSON request payload.',
+          code: 'INVALID_JSON',
+        });
+        return;
+      }
+      next(err);
+    }
+  );
+
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({ status: 'ok' });
+  });
+
+  app.post('/api/analyze-brief', analyzeRateLimitMiddleware, async (req, res) => {
+    if (!req.is('application/json')) {
+      res.status(415).json({
+        error: 'Content-Type must be application/json.',
+        code: 'UNSUPPORTED_MEDIA_TYPE',
+      });
+      return;
+    }
+
     const wantsStream = (req.headers.accept ?? '').includes('application/x-ndjson');
 
     const exactOriginalText = typeof req.body?.requestText === 'string' ? req.body.requestText : '';
@@ -884,9 +1050,11 @@ async function startServer() {
     try {
       ai = getGeminiClient();
     } catch {
+      console.error('[BriefReady] GEMINI_API_KEY is missing or still set to placeholder.');
       res.status(503).json({
-        error:
-          'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets and retry.',
+        error: isProduction
+          ? 'The AI analysis service is temporarily unavailable. Please try again later.'
+          : 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets and retry.',
         code: 'MISSING_API_KEY',
       });
       return;
@@ -959,10 +1127,9 @@ ${exactOriginalText}
       try {
         parsed = JSON.parse(jsonStr) as Record<string, unknown>;
       } catch (parseErr) {
-        const detail = !isProduction
-          ? `Invalid JSON from ${modelUsed}: ${(parseErr as Error).message}`
-          : undefined;
-        console.error('[BriefReady] JSON parse failure:', detail);
+        const internalParseDetail = `Invalid JSON from ${modelUsed}: ${(parseErr as Error).message}`;
+        const detail = !isProduction ? internalParseDetail : undefined;
+        console.error('[BriefReady] JSON parse failure:', internalParseDetail);
         if (wantsStream) {
           writeStreamEvent({
             type: 'error',
@@ -1004,7 +1171,11 @@ ${exactOriginalText}
       }
 
       const formatted = buildErrorResponse(err);
-      console.error('[BriefReady] /api/analyze-brief final failure:', formatted);
+      console.error('[BriefReady] /api/analyze-brief final failure:', {
+        httpStatus: formatted.httpStatus,
+        code: formatted.code,
+        internalLog: formatted.internalLog,
+      });
 
       if (wantsStream) {
         writeStreamEvent({
